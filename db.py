@@ -40,6 +40,8 @@ def initialize():
     with connect() as c:
         c.execute('SELECT pg_advisory_xact_lock(7942026)')
         c.execute(SCHEMA)
+        from migrations import migrate
+        migrate(c)
         if c.execute('SELECT id FROM eg_settings WHERE id=1').fetchone(): return False
         # Align virtual clock to Indian hourly boundaries (UTC offset :30).
         from ml import IST

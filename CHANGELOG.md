@@ -1,4 +1,18 @@
 # Changelog
+## 1.5.0 — Combined commits 3–5
+- Seasonal ARIMA forecasting, model sensitivity explanations, incident grouping, standby suspicion, extra benchmarks and gated feedback model versions.
+- Multi-floor twin and room dialogs, SSE and browser push, provider outbox and grounded Ask EnergyGuard.
+- Versioned slab/ToU billing, comparative savings, role-based access, assignment/audit and scheduled reports.
+- Additive schema v5; all v1.2 features and earlier records retained.
+
+## 1.2.0 — Commit 2/5: meter intelligence
+- Additive schema v2 migration; retain the existing Neon database, records, settings and legacy hourly credentials.
+- One-minute-or-longer interval events, complete-hour rollups and cumulative energy adapter with explicit reset/gap handling.
+- Atomic, idempotent batch/offline synchronization (up to 100 events), meter receipt audit, scoped key issuance/rotation/revocation and heartbeat status.
+- Preview + signed confirmation and bulk import for 20,000 hourly CSV rows / 8 MiB.
+- Meter fleet, coverage history, key activity, protocol code examples and optional cloud-only replay workflow.
+- Added regression and disposable PostgreSQL integration tests; live deployment and physical hardware acceptance pending.
+
 ## 1.1.0 — Commit 1/5: installable web app and reliability
 - Installable PWA manifest, icons, safe public-static service worker and offline information page.
 - Atomic repeatable-read state, shared reading IDs/timestamps and visible-page refresh across overview/rooms/live/alerts.

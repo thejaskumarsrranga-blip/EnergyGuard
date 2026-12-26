@@ -10,6 +10,14 @@ const w=dom.window,d=w.document;
 let requests=0;
 w.fetch=async(url)=>{
  requests++;
+ const path=new URL(url,w.location.origin).pathname;
+ const mock={
+ '/api/identity':{role:'admin',username:'administrator'},
+ '/api/advanced':{forecast:{available:false,reason:'Need data'},standby:{hours:4,energy:.4,suspected:true,note:'Standby suspicion'},incidents:[],versions:[]},
+ '/api/campus':{period:'2026-12',estimated_cost:42,savings_kwh:2,mttr:null,resolved:0,leaderboard:[],tariff:{id:null,config:{slabs:[{upto:null,rate:7}],tou:Array(24).fill(1)}},note:'Test'},
+ '/api/users':[], '/api/assignments':[], '/api/schedules':{schedules:[],runs:[]}, '/api/notifications':{channels:{email:false},outbox:[]}, '/api/audit':[]
+ };
+ if(path in mock)return {status:200,ok:true,json:async()=>mock[path]};
  const q=new URL(url,w.location.origin).searchParams;
  const state=JSON.parse(JSON.stringify(fixture.state));
  state.scope=q.get('scope')||'simulation';state.selected=q.get('room')||'204';
@@ -21,10 +29,13 @@ const click=s=>{const e=d.querySelector(s);assert.ok(e,s);e.click()};
 const change=(s,v)=>{const e=d.querySelector(s);assert.ok(e,s);e.value=v;e.dispatchEvent(new w.Event('change',{bubbles:true}));};
 (async()=>{
  try{
-  w.eval(fs.readFileSync('static/js/app.js','utf8'));
+  w.eval(fs.readFileSync('static/js/app.js','utf8')+'\n'+fs.readFileSync('static/js/final.js','utf8'));
   await pause();assert.ok(d.querySelector('#twin'));
-  for(const page of ['rooms','live','alerts','analytics','model','simulation','devices','reports','settings','overview']){
+  for(const page of ['rooms','live','alerts','analytics','model','simulation','devices','reports','settings','intelligence','campus','operations','overview']){
    click(`#nav button[data-page="${page}"]`);await pause();assert.ok(d.querySelector('#view .panel'),page);
+   if(page==='intelligence')assert.ok(d.querySelector('#ask-form'));
+   if(page==='campus')assert.ok(d.querySelector('#tariff-form'));
+   if(page==='operations')assert.ok(d.querySelector('#user-form'));
    if(page==='alerts'){
     assert.ok(d.querySelectorAll('th')[2].textContent.includes('kWh'));
     assert.ok(d.querySelector('a[href*="/api/export/alerts"]').href.includes('filter=all'));
@@ -36,6 +47,17 @@ const change=(s,v)=>{const e=d.querySelector(s);assert.ok(e,s);e.value=v;e.dispa
    if(page==='devices'){
     assert.ok(d.querySelector('#view').textContent.includes('1,311 hourly records'));assert.ok(d.querySelector('#view').textContent.includes('201 Created'));
     assert.ok(d.querySelector('#python-example').textContent.includes('os.environ["DEVICE_API_KEY"]'));
+    assert.ok(d.querySelector('#view').textContent.includes('20,000 records'));
+    assert.ok(d.querySelector('#view').textContent.includes('Partial energy only'));
+    assert.ok(d.querySelector('#view').textContent.includes('30/60 min'));
+    assert.ok(d.querySelector('#confirm-import').disabled);
+    assert.ok(d.querySelector('#import-form select option[value="CSV01"]'));
+    assert.ok(!d.querySelector('#import-form select option[value="REPLAY01"]'));
+    assert.ok(d.querySelector('[data-rotate-key="REPLAY01"]'));
+    assert.ok(d.querySelector('[data-revoke-key="REPLAY01"]'));
+    assert.ok(d.querySelector('#batch-code').textContent.includes('event_id'));
+    change('#device-form select[name="mode"]','cumulative');
+    assert.equal(d.querySelector('#device-form [name="stale_after_minutes"]').value,'30');
    }
   }
   click('button[data-action="zoom-in"]');assert.ok(d.querySelector('#world').style.getPropertyValue('--zoom'));
@@ -43,6 +65,6 @@ const change=(s,v)=>{const e=d.querySelector(s);assert.ok(e,s);e.value=v;e.dispa
   assert.ok(d.querySelector('#source-hint').textContent.includes('Registered meters'));
   change('#scope','simulation');await pause();assert.ok(d.querySelector('#twin'));
   assert.ok(requests>=3);assert.deepEqual(errors,[]);
-  console.log('PASS: 10 DOM views, expected kWh, filtered export, comparison, API docs, zoom control and source switching.');
+  console.log('PASS: 13 DOM views, expected kWh, filtered export, comparison, API docs, zoom control and source switching.');
  }finally{dom.window.close()}
 })().catch(err=>{console.error(err);process.exitCode=1});

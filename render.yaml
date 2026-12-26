@@ -4,7 +4,7 @@ services:
     runtime: python
     plan: free
     buildCommand: pip install -r requirements.txt
-    startCommand: python db.py && gunicorn app:app --bind 0.0.0.0:$PORT --workers 1 --threads 2 --timeout 120 --access-logfile -
+    startCommand: python db.py && gunicorn app:app --bind 0.0.0.0:$PORT --workers 1 --threads 6 --timeout 120 --access-logfile -
     healthCheckPath: /health
     autoDeployTrigger: commit
     envVars:

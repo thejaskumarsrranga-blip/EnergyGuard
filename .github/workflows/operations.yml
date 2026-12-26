@@ -1,0 +1,21 @@
+name: EnergyGuard scheduled delivery
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '*/5 * * * *'
+permissions:
+  contents: read
+jobs:
+  deliver:
+    runs-on: ubuntu-latest
+    env:
+      EG_URL: ${{ vars.EG_REPLAY_URL }}
+      EG_JOB_KEY: ${{ secrets.EG_JOB_KEY }}
+    steps:
+      - name: Run scheduled reports and notification delivery
+        run: |
+          if [ -z "$EG_URL" ] || [ -z "$EG_JOB_KEY" ]; then
+            echo "Configure repository variable EG_REPLAY_URL and secret EG_JOB_KEY to enable delivery."
+            exit 0
+          fi
+          curl --fail-with-body --max-time 120 --retry 2 -X POST -H "X-Job-Key: $EG_JOB_KEY" "${EG_URL%/}/api/jobs/run"

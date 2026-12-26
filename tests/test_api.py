@@ -56,6 +56,17 @@ def test_device_ingestion_import(client):
     content='ts,kwh\n'+''.join(f'{(t+timedelta(hours=i)).isoformat()},{.4+(i%24)/24:.3f}\n' for i in range(1,169))
     r=c.post('/api/import',headers=h,data={'room_id':'TEST01','file':(io.BytesIO(content.encode()),'test.csv')});assert r.status_code==200,r.json
     assert c.post('/api/retrain',headers=h,json={'room':'TEST01'}).json['trained']==['TEST01']
+    # Trained CSV import uses bulk scoring/alert creation; verify score contract and data persisted.
+    later=t+timedelta(hours=169)
+    payload=f'ts,kwh\n{later.isoformat()},12.0\n'.encode()
+    r=c.post('/api/import',headers=h,data={'room_id':'TEST01','file':(io.BytesIO(payload),'spike.csv')});assert r.status_code==200,r.json
+    from db import connect
+    with connect() as db:
+        stored=db.execute('SELECT id,expected,score,flagged FROM eg_readings WHERE room_id=%s AND ts=%s',('TEST01',later)).fetchone()
+        assert stored['expected'] is not None and stored['score'] is not None
+        if stored['flagged']:
+            assert db.execute('SELECT id FROM eg_alerts WHERE reading_id=%s',(stored['id'],)).fetchone()
+
     assert c.get('/api/state?scope=device&room=TEST01').json['selected']=='TEST01'
 
 def test_release1_consistent_snapshot_and_filter(client):
@@ -63,7 +74,7 @@ def test_release1_consistent_snapshot_and_filter(client):
     c,h=client
     for scope,room in [('simulation','204'),('device','TEST01')]:
         s=c.get(f'/api/state?scope={scope}&room={room}').json
-        assert s['version']=='1.1.0' and s['uci']['hours']==1311
+        assert s['version']=='1.5.0' and s['uci']['hours']==1311
         assert s['snapshot_at']
         loc=next(r for r in s['rooms'] if r['id']==s['selected'])
         if loc['reading_id'] is not None:

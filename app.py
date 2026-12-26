@@ -5,15 +5,19 @@ from flask import Flask,render_template,request,session,redirect,url_for,jsonify
 from werkzeug.middleware.proxy_fix import ProxyFix
 from werkzeug.exceptions import HTTPException
 import psycopg
+from itsdangerous import URLSafeTimedSerializer, BadSignature
+import metering as meter
+import meter_store as meters
+import csv_import as ci
 from db import connect,initialize,insert,load_model,store_model
 from ml import IST,normal,fit,evaluate
 import numpy as np
 from reference import summary as uci_summary, CSV as UCI_CSV
 
 app=Flask(__name__)
-app.config.update(SECRET_KEY=os.environ.get('SECRET_KEY') or secrets.token_hex(32),SESSION_COOKIE_HTTPONLY=True,SESSION_COOKIE_SECURE=os.environ.get('COOKIE_SECURE','1')=='1',SESSION_COOKIE_SAMESITE='Lax',MAX_CONTENT_LENGTH=2*1024*1024)
+app.config.update(SECRET_KEY=os.environ.get('SECRET_KEY') or secrets.token_hex(32),SESSION_COOKIE_HTTPONLY=True,SESSION_COOKIE_SECURE=os.environ.get('COOKIE_SECURE','1')=='1',SESSION_COOKIE_SAMESITE='Lax',MAX_CONTENT_LENGTH=10*1024*1024)
 app.wsgi_app=ProxyFix(app.wsgi_app,x_proto=1,x_host=1)
-VERSION='1.1.0'
+VERSION='1.5.0'
 
 def fail(message,status=400): return jsonify(error=message),status
 
@@ -21,6 +25,16 @@ def api_auth(fn):
     @wraps(fn)
     def inner(*a,**kw):
         if not session.get('admin'): return fail('Please sign in.',401)
+        if session.get('uid') is not None:
+            from final_routes import identity
+            user=identity()
+            if not user:return fail('Account disabled or expired.',401)
+            role=user['role']
+            if request.method not in ('GET','HEAD','OPTIONS') and role!='admin':
+                allowed=request.endpoint in ('logout','ask','push','unsubscribe') or (role=='warden' and request.endpoint in ('review','assign'))
+                if not allowed:return fail('Insufficient permissions.',403)
+            if role!='admin' and request.endpoint in ('audit','notifications'):return fail('Administrator access required.',403)
+
         if request.method not in ('GET','HEAD','OPTIONS') and not hmac.compare_digest(str(request.headers.get('X-CSRF-Token','')),str(session.get('csrf','missing'))): return fail('Invalid session token. Reload and sign in.',403)
         return fn(*a,**kw)
     return inner
@@ -33,9 +47,14 @@ def payload():
 def number(v,lo,hi):
     if isinstance(v,bool): raise ValueError('Expected a number.')
     try: v=float(v)
-    except (TypeError,ValueError): raise ValueError('Expected a number.')
+    except (TypeError,ValueError,OverflowError): raise ValueError('Expected a number.')
     if not math.isfinite(v) or not lo<=v<=hi: raise ValueError(f'Value must be between {lo} and {hi}.')
     return v
+
+def whole_number(v,lo,hi):
+    n=number(v,lo,hi)
+    if not n.is_integer():raise ValueError('Expected a whole number.')
+    return int(n)
 
 def timestamp(v):
     try: t=datetime.fromisoformat(str(v).replace('Z','+00:00'))
@@ -57,6 +76,8 @@ def headers(r):
     if not request.path.startswith('/static/'): r.headers['Cache-Control']='no-store'
     return r
 
+@app.errorhandler(meter.MeterError)
+def meter_error(e): return fail(str(e),e.status)
 @app.errorhandler(ValueError)
 def value_error(e): return fail(str(e))
 @app.errorhandler(psycopg.Error)
@@ -72,6 +93,12 @@ def login():
     if request.method=='POST':
         password=os.environ.get('ADMIN_PASSWORD',''); token=session.get('login_csrf','')
         if not token or not hmac.compare_digest(str(request.form.get('csrf','')),token): err='Session expired. Try again.'
+        elif request.form.get('username','').strip():
+            from final_routes import authenticate_user
+            user=authenticate_user(request.form['username'].strip().lower(),request.form.get('password',''))
+            if user:
+                session.clear();session['admin']=True;session['uid']=user['id'];session['csrf']=secrets.token_hex(32);return redirect('/')
+            err='Invalid account or password.'
         elif not password: err='Administrator password is not configured on Render.'
         elif hmac.compare_digest(request.form.get('password','').encode(),password.encode()):
             session.clear(); session['admin']=True;session['csrf']=secrets.token_hex(32); return redirect('/')
@@ -112,7 +139,7 @@ def logout(): session.clear();return jsonify(ok=True)
 def health():
     try:
         with connect() as c:
-            if not c.execute('SELECT 1 FROM eg_settings WHERE id=1').fetchone(): return jsonify(status='unavailable'),503
+            if not c.execute('SELECT 1 FROM eg_settings WHERE id=1').fetchone() or not c.execute('SELECT 1 FROM eg_schema_versions WHERE version=5').fetchone(): return jsonify(status='unavailable'),503
         return jsonify(status='ok',version=VERSION)
     except Exception: return jsonify(status='unavailable'),503
 
@@ -144,14 +171,13 @@ def state():
             end=selected['ts']; series=c.execute('SELECT id,ts,kwh,expected,flagged,ratio,score FROM eg_readings WHERE room_id=%s AND ts>%s AND ts<=%s ORDER BY ts',(room,end-timedelta(hours=hours),end)).fetchall()
             heat=c.execute("SELECT extract(isodow from ts AT TIME ZONE 'Asia/Kolkata')::int AS day,extract(hour from ts AT TIME ZONE 'Asia/Kolkata')::int AS hour,avg(kwh)::float AS value FROM eg_readings WHERE room_id=%s AND ts>%s GROUP BY 1,2 ORDER BY 1,2",(room,end-timedelta(days=60))).fetchall()
             history=c.execute("SELECT (ts AT TIME ZONE 'Asia/Kolkata')::date::text AS day,sum(kwh)::float AS energy FROM eg_readings WHERE room_id=%s AND ts>%s GROUP BY 1 ORDER BY 1",(room,end-timedelta(days=30))).fetchall()
-            b=load_model(c,room)
-            if b:
-                from ml import context
-                forecast=[{'ts':end+timedelta(hours=i),'kwh':b['profile'].get(context(end+timedelta(hours=i)),b['fallback'])} for i in range(1,25)]
+            from advanced_ml import forecast as real_forecast
+            history_rows=list(reversed(c.execute('SELECT ts,kwh FROM eg_readings WHERE room_id=%s ORDER BY ts DESC LIMIT 2160',(room,)).fetchall()))
+            forecast=real_forecast([(r['ts'],r['kwh']) for r in history_rows]).get('points',[])
         model_rows=c.execute('SELECT room_id,trained_at,samples FROM eg_models ORDER BY room_id').fetchall()
         ev=c.execute('SELECT payload FROM eg_evaluation WHERE id=1').fetchone()['payload']
         energy=sum(t['energy'] for t in totals); excess=sum(t['excess'] for t in totals)
-        return reply(dict(version=VERSION,scope=scope,clock=anchor,snapshot_at=datetime.now(timezone.utc),uci=uci_summary(),rooms=rooms,selected=room,series=series,heat=heat,history=history,forecast=forecast,totals=totals,alerts=alerts,settings=s,models=model_rows,metrics=ev,summary=dict(energy=energy,excess=excess,anomalies=sum(t['anomalies'] for t in totals),open=open_count,cost=energy*s['tariff'],carbon=energy*s['carbon'],excess_cost=excess*s['tariff'],top=totals[0]['name'] if totals else '—')))
+        return reply(dict(version=VERSION,event_cursor=c.execute("SELECT COALESCE(max(id),0) AS n FROM eg_events").fetchone()["n"],device_status=meters.device_status(c),scope=scope,clock=anchor,snapshot_at=datetime.now(timezone.utc),uci=uci_summary(),rooms=rooms,selected=room,series=series,heat=heat,history=history,forecast=forecast,totals=totals,alerts=alerts,settings=s,models=model_rows,metrics=ev,summary=dict(energy=energy,excess=excess,anomalies=sum(t['anomalies'] for t in totals),open=open_count,cost=energy*s['tariff'],carbon=energy*s['carbon'],excess_cost=excess*s['tariff'],top=totals[0]['name'] if totals else '—')))
 
 @app.post('/api/simulate/next')
 @api_auth
@@ -176,6 +202,9 @@ def review(alert_id):
     with connect() as c:
         r=c.execute('UPDATE eg_alerts SET status=%s,note=%s,reviewed_at=CASE WHEN %s=\'new\' THEN NULL ELSE now() END WHERE id=%s RETURNING id',(status,note,status,alert_id)).fetchone()
         if not r: return fail('Alert not found.',404)
+        from operations import audit
+        from final_routes import identity
+        audit(c,identity()['username'],'alert_review',{'alert_id':alert_id,'status':status})
     return jsonify(ok=True)
 
 @app.put('/api/settings')
@@ -206,48 +235,141 @@ def retrain():
 def device_create():
     d=payload(); rid=str(d.get('id','')).upper(); name=str(d.get('name','')).strip(); building=str(d.get('building','')).strip()
     if not re.fullmatch(r'[A-Z0-9_-]{1,24}',rid) or not 1<=len(name)<=60 or not 1<=len(building)<=60: return fail('Enter a unique ID, name and building.')
-    floor=int(number(d.get('floor',1),0,50))
+    floor=whole_number(d.get('floor',1),0,50); mode=d.get('mode','hourly')
+    if mode not in meter.MODES: return fail('Unknown meter mode.')
+    requested=d.get('issue_key',False)
+    if not isinstance(requested,bool): return fail('issue_key must be a JSON boolean.')
+    stale=whole_number(d.get('stale_after_minutes',90 if mode=='hourly' else 30),1,10080)
     with connect() as c:
         r=c.execute("INSERT INTO eg_rooms(id,name,building,floor,kind,scale,source) VALUES(%s,%s,%s,%s,'device',1,'device') ON CONFLICT DO NOTHING RETURNING id",(rid,name,building,floor)).fetchone()
         if not r: return fail('Location ID already exists.',409)
+        token,digest=meter.issue_key() if requested or mode!='hourly' else (None,None)
+        c.execute("INSERT INTO eg_device_config(room_id,mode,key_state,key_hash,stale_after_minutes,key_changed_at) VALUES(%s,%s,%s,%s,%s,CASE WHEN %s THEN now() ELSE NULL END)",(rid,mode,'active' if token else 'legacy',digest,stale,bool(token)))
+        meters.audit(c,rid,'registered')
+        if token:meters.audit(c,rid,'key_issued')
+    result={'ok':True,'room_id':rid,'mode':mode}
+    if token:result['device_key']=token
+    return jsonify(result)
+
+def configured_device(c,room,lock=False):
+    cfg=meters.get_config(c,meter.room_id(room),lock)
+    if not cfg:raise meter.MeterError('Register a device location first.',404)
+    return cfg
+
+@app.get('/api/devices/health')
+@api_auth
+def device_health():
+    with connect() as c:return reply({'devices':meters.device_status(c)})
+
+@app.route('/api/devices/<room>/key',methods=['POST','DELETE'])
+@api_auth
+def device_key(room):
+    with connect() as c:
+        cfg=configured_device(c,room,True)
+        if request.method=='DELETE':
+            c.execute("UPDATE eg_device_config SET key_state='revoked',key_hash=NULL,key_changed_at=now() WHERE room_id=%s",(room,))
+            meters.audit(c,room,'key_revoked');result={'ok':True}
+        else:result={'ok':True,'device_key':meters.rotate_key(c,room,cfg)}
+    return reply(result)
+
+@app.put('/api/devices/<room>/health')
+@api_auth
+def configure_health(room):
+    stale=whole_number(payload().get('stale_after_minutes'),1,10080)
+    with connect() as c:
+        configured_device(c,room,True)
+        c.execute('UPDATE eg_device_config SET stale_after_minutes=%s WHERE room_id=%s',(stale,room))
+        meters.audit(c,room,'health_configured')
+    return jsonify(ok=True)
+
+@app.get('/api/devices/<room>/rollups')
+@api_auth
+def device_rollups(room):
+    with connect() as c:
+        configured_device(c,room)
+        return reply({'room_id':room,'hours':meters.rollup_history(c,room),'audit':meters.audit_history(c,room)})
+
+def provided_key():
+    key=request.headers.get('X-Device-Key','')
+    if not key or len(key)>256:raise meter.MeterError('Device ingestion disabled or invalid key.',401)
+    return key
+
+@app.post('/api/devices/heartbeat')
+def device_heartbeat():
+    key=provided_key();room=meter.room_id(payload().get('room_id'))
+    with connect() as c:
+        meters.authenticate(c,room,key,os.environ.get('DEVICE_API_KEY',''));meters.touch(c,room)
     return jsonify(ok=True)
 
 @app.post('/api/readings')
 def ingest():
-    key=os.environ.get('DEVICE_API_KEY','')
-    if not key or not hmac.compare_digest(request.headers.get('X-Device-Key','').encode(),key.encode()): return fail('Device ingestion disabled or invalid key.',401)
-    d=payload(); room=str(d.get('room_id','')); k=number(d.get('kwh'),0,100000);ts=timestamp(d.get('ts'))
-    if ts>datetime.now(timezone.utc)+timedelta(minutes=5): return fail('Future timestamps are not accepted.')
+    key=provided_key()
+    d=payload();k=meter.finite_number(d.get('kwh'),0,meter.MAX_KWH,'kwh');ts=meter.parse_timestamp(d.get('ts'),hourly=True);room=meter.room_id(d.get('room_id'))
     with connect() as c:
-        s=settings(c,True); r=c.execute("SELECT id FROM eg_rooms WHERE id=%s AND source='device'",(room,)).fetchone()
-        if not r: return fail('Register a device location first.',404)
+        s=settings(c,True);cfg=meters.authenticate(c,room,key,os.environ.get('DEVICE_API_KEY',''));meters.require_mode(cfg,'hourly')
         last=latest(c,room)
-        if last and ts<=last: return fail('Duplicate or out-of-order reading.',409)
-        b=load_model(c,room); result=insert(c,room,ts,k,'device',None,b,prior(c,room),s['guard'])
+        if last and ts<=last:raise meter.MeterError('Duplicate or out-of-order reading.',409)
+        b=load_model(c,room);result=insert(c,room,ts,k,'device',None,b,meters.previous_usage(c,room,ts),s['guard']);meters.touch(c,room)
     return reply(result),201
+
+def accept_events(mode,room,events,key):
+    with connect() as c:
+        s=settings(c,True);cfg=meters.authenticate(c,room,key,os.environ.get('DEVICE_API_KEY',''));meters.require_mode(cfg,mode)
+        result=meters.run_batch(c,room,events,s['guard'])
+    return reply(result),201 if result['accepted'] else 200
+
+@app.post('/api/readings/interval')
+def ingest_interval():
+    key=provided_key();d=payload();room=meter.room_id(d.get('room_id'))
+    return accept_events('interval',room,[meter.normalize_event('interval',d)],key)
+
+@app.post('/api/readings/cumulative')
+def ingest_cumulative():
+    key=provided_key();d=payload();room=meter.room_id(d.get('room_id'))
+    return accept_events('cumulative',room,[meter.normalize_event('cumulative',d)],key)
+
+@app.post('/api/readings/batch')
+def ingest_batch():
+    key=provided_key();d=payload();room=meter.room_id(d.get('room_id'));mode=d.get('mode')
+    if mode not in meter.MODES:raise meter.MeterError('mode must be hourly, interval or cumulative.')
+    return accept_events(mode,room,meter.normalize_batch(mode,d.get('events')),key)
+
+def read_csv_request():
+    f=request.files.get('file');room=meter.room_id(request.form.get('room_id'))
+    if not f:raise meter.MeterError('Select a CSV file.')
+    rows,digest=ci.parse_csv(f.read(ci.MAX_BYTES+1))
+    return room,rows,digest
+
+def csv_preflight(c,room,rows,lock=False):
+    cfg=configured_device(c,room,lock);meters.require_mode(cfg,'hourly')
+    last=latest(c,room)
+    if last and rows[0][0]<=last:raise meter.MeterError('CSV must follow the last existing reading.',409)
+    return last
+
+def preview_signer():
+    return URLSafeTimedSerializer(app.secret_key,salt='energyguard-csv-preview-v2')
+
+@app.post('/api/import/preview')
+@api_auth
+def import_preview():
+    room,rows,digest=read_csv_request()
+    with connect() as c:
+        csv_preflight(c,room,rows)
+    return reply({**ci.preview(rows),'room_id':room,'preview_token':preview_signer().dumps({'room':room,'sha':digest})})
 
 @app.post('/api/import')
 @api_auth
 def import_csv():
-    f=request.files.get('file'); room=request.form.get('room_id','')
-    if not f: return fail('Select a CSV file.')
-    try: reader=csv.DictReader(io.StringIO(f.read().decode('utf-8-sig'))); rows=[]
-    except UnicodeError: return fail('CSV must be UTF-8.')
-    if not reader.fieldnames or not {'ts','kwh'}.issubset(reader.fieldnames): return fail('CSV headers must include ts,kwh.')
-    for i,row in enumerate(reader):
-        if i>=2000: return fail('Maximum 2,000 rows per import.')
-        rows.append((timestamp(row['ts']),number(row['kwh'],0,100000)))
-    if not rows: return fail('CSV has no data.')
-    rows.sort(); now=datetime.now(timezone.utc)
-    if len({t for t,k in rows})!=len(rows) or rows[-1][0]>now+timedelta(minutes=5): return fail('Duplicate or future timestamps.')
+    room,rows,digest=read_csv_request();token=request.form.get('preview_token')
+    # Direct import remains available to v1.1 integrations; UI requires signed preview.
+    if token is not None:
+        try:verified=preview_signer().loads(token,max_age=900)
+        except BadSignature:raise meter.MeterError('Preview expired or invalid. Preview the file again.',409)
+        if verified!={'room':room,'sha':digest}:raise meter.MeterError('CSV or destination changed. Preview again.',409)
     with connect() as c:
-        s=settings(c,True)
-        if not c.execute("SELECT id FROM eg_rooms WHERE id=%s AND source='device'",(room,)).fetchone(): return fail('Select a registered device location.')
-        last=latest(c,room)
-        if last and rows[0][0]<=last: return fail('CSV must follow the last existing reading.',409)
-        b=load_model(c,room); p=prior(c,room); count=0
-        for t,k in rows:
-            result=insert(c,room,t,k,'device',None,b,p,s['guard']);p=(p+[k])[-5:];count+=int(result['flagged'])
+        s=settings(c,True);csv_preflight(c,room,rows,True)
+        b=load_model(c,room);count=ci.bulk_store(c,room,rows,b,meters.previous_usage(c,room,rows[0][0]),s['guard'])
+        c.execute('UPDATE eg_device_config SET last_import_at=now() WHERE room_id=%s',(room,))
     return jsonify(imported=len(rows),flagged=count,note='Imported as device/CSV data. Train the location model after at least 168 readings.')
 
 @app.get('/api/export/<kind>')
@@ -267,6 +389,9 @@ def export(kind):
     for row in rows:
         writer.writerow({k:("'"+v if isinstance(v,str) and v.startswith(('=','+','-','@','\t','\r')) else v) for k,v in serialize(row).items()})
     return Response(out.getvalue(),mimetype='text/csv',headers={'Content-Disposition':f'attachment; filename="energyguard-{kind}.csv"'})
+
+from final_routes import register
+register(app,api_auth,reply,fail,payload)
 
 if __name__=='__main__':
     initialize();app.run(port=int(os.getenv('PORT','8000')))

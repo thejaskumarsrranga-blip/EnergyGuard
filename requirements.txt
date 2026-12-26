@@ -3,3 +3,4 @@ gunicorn==23.0.0
 psycopg[binary]==3.2.10
 numpy==2.3.5
 scikit-learn==1.8.0
+pywebpush==2.1.2

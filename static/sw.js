@@ -1,9 +1,9 @@
 'use strict';
 // Cache ONLY public static files; authenticated HTML, API and POST requests
 // always use the network. No private readings/credentials are persisted offline.
-const CACHE='energyguard-public-v1.1.0';
+const CACHE='energyguard-public-v1.5.0';
 const OFFLINE='/static/offline.html';
-const PUBLIC=[OFFLINE,'/static/css/app.css','/static/js/app.js','/static/js/pwa.js','/static/icons/icon-192.png','/static/icons/icon-512.png','/manifest.webmanifest'];
+const PUBLIC=[OFFLINE,'/static/css/app.css','/static/js/app.js','/static/js/pwa.js','/static/js/final.js','/static/icons/icon-192.png','/static/icons/icon-512.png','/manifest.webmanifest'];
 const allowed=new Set(PUBLIC);
 self.addEventListener('install',e=>e.waitUntil(caches.open(CACHE).then(c=>c.addAll(PUBLIC)).then(()=>self.skipWaiting())));
 self.addEventListener('activate',e=>e.waitUntil(caches.keys().then(keys=>Promise.all(keys.filter(k=>k.startsWith('energyguard-public-')&&k!==CACHE).map(k=>caches.delete(k)))).then(()=>self.clients.claim())));
@@ -19,3 +19,6 @@ self.addEventListener('fetch',e=>{
    return res;
  }).catch(()=>caches.open(CACHE).then(c=>c.match(u.pathname))));
 });
+
+self.addEventListener('push',e=>{let d={title:'EnergyGuard',body:'A new campus update is available.'};try{d=e.data.json()}catch{}e.waitUntil(self.registration.showNotification(String(d.title||'EnergyGuard'),{body:String(d.body||''),icon:'/static/icons/icon-192.png'}))});
+self.addEventListener('notificationclick',e=>{e.notification.close();e.waitUntil(clients.openWindow('/'))});

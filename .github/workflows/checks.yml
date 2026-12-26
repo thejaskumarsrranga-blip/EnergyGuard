@@ -28,8 +28,8 @@ jobs:
           python-version: '3.12'
           cache: pip
       - run: pip install -r requirements.txt pytest==8.3.5
-      - run: python -m compileall -q app.py db.py ml.py reference.py scripts tests
-      - run: node --check static/js/app.js && node --check static/js/pwa.js && node --check static/sw.js
+      - run: python -m compileall -q app.py db.py ml.py reference.py migrations.py metering.py meter_store.py csv_import.py advanced_ml.py final_schema.py final_routes.py operations.py scripts tests
+      - run: node --check static/js/final.js && node --check static/js/app.js && node --check static/js/pwa.js && node --check static/sw.js
       - run: python -m pytest -q
       - name: UI DOM smoke test (development only)
         run: |
