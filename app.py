@@ -1,18 +1,19 @@
 import os,csv,io,math,secrets,hmac,re
 from datetime import datetime,timedelta,timezone
 from functools import wraps
-from flask import Flask,render_template,request,session,redirect,url_for,jsonify,Response
+from flask import Flask,render_template,request,session,redirect,url_for,jsonify,Response,send_from_directory,send_file
 from werkzeug.middleware.proxy_fix import ProxyFix
 from werkzeug.exceptions import HTTPException
 import psycopg
 from db import connect,initialize,insert,load_model,store_model
 from ml import IST,normal,fit,evaluate
 import numpy as np
+from reference import summary as uci_summary, CSV as UCI_CSV
 
 app=Flask(__name__)
 app.config.update(SECRET_KEY=os.environ.get('SECRET_KEY') or secrets.token_hex(32),SESSION_COOKIE_HTTPONLY=True,SESSION_COOKIE_SECURE=os.environ.get('COOKIE_SECURE','1')=='1',SESSION_COOKIE_SAMESITE='Lax',MAX_CONTENT_LENGTH=2*1024*1024)
 app.wsgi_app=ProxyFix(app.wsgi_app,x_proto=1,x_host=1)
-VERSION='1.0.0'
+VERSION='1.1.0'
 
 def fail(message,status=400): return jsonify(error=message),status
 
@@ -76,12 +77,32 @@ def login():
             session.clear(); session['admin']=True;session['csrf']=secrets.token_hex(32); return redirect('/')
         else: err='Incorrect password.'
     session['login_csrf']=secrets.token_hex(32)
-    return render_template('login.html',error=err,csrf=session['login_csrf'])
+    return render_template('login.html',error=err,csrf=session['login_csrf'],version=VERSION)
 
 @app.get('/')
 def index():
     if not session.get('admin'): return redirect(url_for('login'))
     return render_template('index.html',csrf=session['csrf'],version=VERSION)
+
+@app.get('/manifest.webmanifest')
+def manifest():
+    return send_from_directory(app.static_folder,'manifest.webmanifest',mimetype='application/manifest+json')
+
+@app.get('/sw.js')
+def service_worker():
+    response=send_from_directory(app.static_folder,'sw.js',mimetype='application/javascript')
+    response.headers['Service-Worker-Allowed']='/'
+    return response
+
+@app.get('/api/reference/uci')
+@api_auth
+def uci_reference():
+    return jsonify(uci_summary())
+
+@app.get('/api/reference/uci.csv')
+@api_auth
+def uci_download():
+    return send_file(UCI_CSV,mimetype='text/csv',as_attachment=True,download_name='energyguard-uci-hourly.csv')
 
 @app.post('/api/logout')
 @api_auth
@@ -100,8 +121,8 @@ def prior(c,room): return [r['kwh'] for r in reversed(c.execute('SELECT kwh FROM
 def latest(c,room):
     r=c.execute('SELECT max(ts) AS ts FROM eg_readings WHERE room_id=%s',(room,)).fetchone(); return r['ts']
 
-def alert_rows(c,limit=100):
-    return c.execute('SELECT a.*,r.room_id,r.ts,r.kwh,r.expected,r.ratio,r.score,r.source,rooms.name FROM eg_alerts a JOIN eg_readings r ON r.id=a.reading_id JOIN eg_rooms rooms ON rooms.id=r.room_id ORDER BY r.ts DESC,a.id DESC LIMIT %s',(limit,)).fetchall()
+def alert_rows(c,scope,limit=100):
+    return c.execute('SELECT a.*,r.room_id,r.ts,r.kwh,r.expected,r.ratio,r.score,r.source,rooms.name FROM eg_alerts a JOIN eg_readings r ON r.id=a.reading_id JOIN eg_rooms rooms ON rooms.id=r.room_id WHERE r.source=%s ORDER BY r.ts DESC,a.id DESC LIMIT %s',(scope,limit)).fetchall()
 
 @app.get('/api/state')
 @api_auth
@@ -109,16 +130,18 @@ def state():
     room=request.args.get('room','204'); hours=int(number(request.args.get('hours',24),24,720)); scope=request.args.get('scope','simulation')
     if scope not in ('simulation','device'): return fail('Invalid scope')
     with connect() as c:
-        s=settings(c); rooms=c.execute('''SELECT m.*,l.ts,l.kwh,l.expected,l.flagged,l.ratio,l.score, (SELECT severity FROM eg_alerts WHERE reading_id=l.id) severity, EXISTS(SELECT 1 FROM eg_models WHERE room_id=m.id) trained FROM eg_rooms m LEFT JOIN LATERAL (SELECT * FROM eg_readings WHERE room_id=m.id ORDER BY ts DESC LIMIT 1) l ON true ORDER BY m.id''').fetchall()
+        # All panels read a single PostgreSQL snapshot: no mixed old/new readings.
+        c.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY')
+        s=settings(c); rooms=c.execute('''SELECT m.*,l.id AS reading_id,l.ts,l.kwh,l.expected,l.flagged,l.ratio,l.score, (SELECT severity FROM eg_alerts WHERE reading_id=l.id) severity, EXISTS(SELECT 1 FROM eg_models WHERE room_id=m.id) trained FROM eg_rooms m LEFT JOIN LATERAL (SELECT * FROM eg_readings WHERE room_id=m.id ORDER BY ts DESC LIMIT 1) l ON true ORDER BY m.id''').fetchall()
         active=[r for r in rooms if r['source']==scope]; selected=next((r for r in active if r['id']==room),active[0] if active else None); room=selected['id'] if selected else ''
         anchor=s['clock'] if scope=='simulation' else datetime.now(timezone.utc)
         window=anchor-timedelta(hours=24)
         totals=c.execute('''SELECT m.id,m.name,COALESCE(sum(r.kwh),0)::float AS energy,COALESCE(sum(CASE WHEN r.flagged THEN greatest(r.kwh-r.expected,0) ELSE 0 END),0)::float AS excess,count(r.id) FILTER (WHERE r.flagged) AS anomalies,count(r.id) AS samples FROM eg_rooms m LEFT JOIN eg_readings r ON r.room_id=m.id AND r.ts>%s AND r.ts<=%s WHERE m.source=%s GROUP BY m.id,m.name ORDER BY energy DESC''',(window,anchor,scope)).fetchall()
-        alerts=[a for a in alert_rows(c,500) if a['source']==scope]
+        alerts=alert_rows(c,scope,500)
         open_count=c.execute("SELECT count(*) n FROM eg_alerts a JOIN eg_readings r ON r.id=a.reading_id WHERE a.status='new' AND r.source=%s",(scope,)).fetchone()['n']
         series=[]; heat=[]; history=[]; forecast=[]
         if selected and selected['ts']:
-            end=selected['ts']; series=c.execute('SELECT ts,kwh,expected,flagged,ratio,score FROM eg_readings WHERE room_id=%s AND ts>%s AND ts<=%s ORDER BY ts',(room,end-timedelta(hours=hours),end)).fetchall()
+            end=selected['ts']; series=c.execute('SELECT id,ts,kwh,expected,flagged,ratio,score FROM eg_readings WHERE room_id=%s AND ts>%s AND ts<=%s ORDER BY ts',(room,end-timedelta(hours=hours),end)).fetchall()
             heat=c.execute("SELECT extract(isodow from ts AT TIME ZONE 'Asia/Kolkata')::int AS day,extract(hour from ts AT TIME ZONE 'Asia/Kolkata')::int AS hour,avg(kwh)::float AS value FROM eg_readings WHERE room_id=%s AND ts>%s GROUP BY 1,2 ORDER BY 1,2",(room,end-timedelta(days=60))).fetchall()
             history=c.execute("SELECT (ts AT TIME ZONE 'Asia/Kolkata')::date::text AS day,sum(kwh)::float AS energy FROM eg_readings WHERE room_id=%s AND ts>%s GROUP BY 1 ORDER BY 1",(room,end-timedelta(days=30))).fetchall()
             b=load_model(c,room)
@@ -128,7 +151,7 @@ def state():
         model_rows=c.execute('SELECT room_id,trained_at,samples FROM eg_models ORDER BY room_id').fetchall()
         ev=c.execute('SELECT payload FROM eg_evaluation WHERE id=1').fetchone()['payload']
         energy=sum(t['energy'] for t in totals); excess=sum(t['excess'] for t in totals)
-        return reply(dict(version=VERSION,scope=scope,clock=anchor,rooms=rooms,selected=room,series=series,heat=heat,history=history,forecast=forecast,totals=totals,alerts=alerts,settings=s,models=model_rows,metrics=ev,summary=dict(energy=energy,excess=excess,anomalies=sum(t['anomalies'] for t in totals),open=open_count,cost=energy*s['tariff'],carbon=energy*s['carbon'],excess_cost=excess*s['tariff'],top=totals[0]['name'] if totals else '—')))
+        return reply(dict(version=VERSION,scope=scope,clock=anchor,snapshot_at=datetime.now(timezone.utc),uci=uci_summary(),rooms=rooms,selected=room,series=series,heat=heat,history=history,forecast=forecast,totals=totals,alerts=alerts,settings=s,models=model_rows,metrics=ev,summary=dict(energy=energy,excess=excess,anomalies=sum(t['anomalies'] for t in totals),open=open_count,cost=energy*s['tariff'],carbon=energy*s['carbon'],excess_cost=excess*s['tariff'],top=totals[0]['name'] if totals else '—')))
 
 @app.post('/api/simulate/next')
 @api_auth
@@ -233,7 +256,11 @@ def export(kind):
     scope=request.args.get('scope','simulation'); room=request.args.get('room','')
     if scope not in ('simulation','device'): return fail('Invalid scope.')
     with connect() as c:
-        if kind=='alerts': rows=c.execute('SELECT r.room_id,r.ts,r.kwh,r.expected,r.ratio,a.severity,a.status,a.message,a.note FROM eg_alerts a JOIN eg_readings r ON r.id=a.reading_id WHERE r.source=%s ORDER BY r.ts DESC LIMIT 50000',(scope,)).fetchall(); fields=['room_id','ts','kwh','expected','ratio','severity','status','message','note']
+        if kind=='alerts':
+            alert_filter=request.args.get('filter','all')
+            if alert_filter not in ('all','high','medium','low','new','reviewed','resolved','false_alarm'): return fail('Invalid alert filter.')
+            rows=c.execute('SELECT r.room_id,r.ts,r.kwh,r.expected,r.ratio,a.severity,a.status,a.message,a.note FROM eg_alerts a JOIN eg_readings r ON r.id=a.reading_id WHERE r.source=%s AND (%s=\'all\' OR a.severity=%s OR a.status=%s) ORDER BY r.ts DESC LIMIT 50000',(scope,alert_filter,alert_filter,alert_filter)).fetchall()
+            fields=['room_id','ts','kwh','expected','ratio','severity','status','message','note']
         elif kind=='readings': rows=c.execute('SELECT room_id,ts,kwh,expected,ratio,score,flagged,source FROM eg_readings WHERE source=%s AND (%s=\'\' OR room_id=%s) ORDER BY ts DESC LIMIT 50000',(scope,room,room)).fetchall();fields=['room_id','ts','kwh','expected','ratio','score','flagged','source']
         else: return fail('Unknown export.',404)
     out=io.StringIO(); writer=csv.DictWriter(out,fieldnames=fields);writer.writeheader()

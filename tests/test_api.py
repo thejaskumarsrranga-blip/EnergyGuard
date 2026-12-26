@@ -57,3 +57,22 @@ def test_device_ingestion_import(client):
     r=c.post('/api/import',headers=h,data={'room_id':'TEST01','file':(io.BytesIO(content.encode()),'test.csv')});assert r.status_code==200,r.json
     assert c.post('/api/retrain',headers=h,json={'room':'TEST01'}).json['trained']==['TEST01']
     assert c.get('/api/state?scope=device&room=TEST01').json['selected']=='TEST01'
+
+def test_release1_consistent_snapshot_and_filter(client):
+    import csv,io
+    c,h=client
+    for scope,room in [('simulation','204'),('device','TEST01')]:
+        s=c.get(f'/api/state?scope={scope}&room={room}').json
+        assert s['version']=='1.1.0' and s['uci']['hours']==1311
+        assert s['snapshot_at']
+        loc=next(r for r in s['rooms'] if r['id']==s['selected'])
+        if loc['reading_id'] is not None:
+            last=s['series'][-1]
+            assert loc['reading_id']==last['id']
+            assert loc['kwh']==last['kwh'] and loc['expected']==last['expected'] and loc['flagged']==last['flagged']
+        assert all(a['source']==scope for a in s['alerts'])
+    export=c.get('/api/export/alerts?scope=simulation&filter=high')
+    assert export.status_code==200
+    rows=list(csv.DictReader(io.StringIO(export.get_data(as_text=True))))
+    assert all(r['severity']=='high' for r in rows)
+    assert c.get('/api/export/alerts?scope=simulation&filter=invalid').status_code==400

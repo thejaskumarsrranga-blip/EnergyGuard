@@ -9,3 +9,6 @@ Schema: eg_rooms, eg_readings (unique room+timestamp), eg_alerts (unique reading
 Review acceptance: successful GitHub CI, health check, login, 3D selection and rotation, real anomaly detection on injected test, durable settings and alert review after redeploy, correct source labels, reproducible model evaluation. Record a five-minute demonstration. Real UCI evaluation is optional and must be separately executed before quoting. For project report: replace older FastAPI/React/SQLite references with current stack, cite measured results from latest deployment, explain synthetic limitations and guard, include actual screenshots and distinguish demo data from hardware. IEEE paper and faculty PPT are not included in this code release.
 
 Future work: verified UCI result, ablation study, more realistic injected and natural anomalies, calibrated time-series gap treatment, LSTM comparison only if feasible, real IoT safety-supervised validation, per-device authentication, rate limiting, multi-user roles, campus mapping, server PDF/email alerts, migrations and production backups.
+
+## Upgrade programme
+Five cumulative commits and acceptance gates are specified in RELEASE_ROADMAP.md. Commit 1 adds PWA installation, synchronized state and the official UCI sample. Later scope remains planned.
